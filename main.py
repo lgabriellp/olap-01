@@ -4,6 +4,8 @@ import polars as pl
 from clickhouse_driver import Client
 from dotenv import load_dotenv
 import click
+from rich.console import Console
+from rich.table import Table
 
 load_dotenv()
 
@@ -104,15 +106,10 @@ def load_data():
 
 
 @cli.command('cross-sell')
-@click.argument('user_id', type=int)
-@click.argument('point_in_time', type=str)
-def cross_sell(user_id, point_in_time):
-    """
-    Recommends products frequently purchased with a user's last viewed item.
-    
-    USER_ID: The ID of the user to get recommendations for.
-    POINT_IN_TIME: The reference time for recommendations (e.g., '2019-11-01 00:00:00').
-    """
+@click.option('--user-id', required=True, type=int, help='The ID of the user to get recommendations for.')
+@click.option('--time', required=True, type=str, help="The reference time for recommendations (e.g., '2019-11-01 00:00:00').")
+def cross_sell(user_id, time):
+    """Recommends products frequently purchased with a user's last viewed item."""
     client = get_client()
     if not client:
         return
@@ -122,7 +119,7 @@ def cross_sell(user_id, point_in_time):
             target_product_id AS (
                 SELECT product_id
                 FROM event
-                WHERE user_id = %(user_id)s AND event_time < %(point_in_time)s
+                WHERE user_id = %(user_id)s AND event_type = 'view' AND event_time < %(point_in_time)s
                 ORDER BY event_time DESC
                 LIMIT 1
             ),
@@ -136,6 +133,8 @@ def cross_sell(user_id, point_in_time):
             )
         SELECT
             product_id,
+            any(category_code),
+            any(brand),
             count() AS co_purchase_count
         FROM event
         WHERE user_session IN (SELECT user_session FROM sessions_with_target_product)
@@ -146,14 +145,22 @@ def cross_sell(user_id, point_in_time):
         ORDER BY co_purchase_count DESC
         LIMIT 10;
     """
-    params = {'user_id': user_id, 'point_in_time': point_in_time}
+    params = {'user_id': user_id, 'point_in_time': time}
     try:
         click.echo(f"Getting cross-sell recommendations for user {user_id}...")
         results = client.execute(query, params)
         if results:
-            click.echo("Top 10 cross-sell recommendations (product_id, co_purchase_count):")
+            console = Console()
+            table = Table(title=f"Top 10 Cross-Sell Recommendations for User {user_id}")
+            table.add_column("Product ID", justify="right", style="cyan", no_wrap=True)
+            table.add_column("Category", style="magenta")
+            table.add_column("Brand", style="green")
+            table.add_column("Co-purchase Count", justify="right", style="yellow")
+
             for row in results:
-                click.echo(f"- {row[0]} ({row[1]} co-purchases)")
+                table.add_row(str(row[0]), str(row[1]), str(row[2]), str(row[3]))
+            
+            console.print(table)
         else:
             click.echo("No cross-sell recommendations found.")
     except Exception as e:
@@ -161,15 +168,10 @@ def cross_sell(user_id, point_in_time):
 
 
 @cli.command('alternatives')
-@click.argument('user_id', type=int)
-@click.argument('point_in_time', type=str)
-def alternatives(user_id, point_in_time):
-    """
-    Recommends alternative products from the same category and price range.
-    
-    USER_ID: The ID of the user to get recommendations for.
-    POINT_IN_TIME: The reference time for recommendations (e.g., '2019-11-01 00:00:00').
-    """
+@click.option('--user-id', required=True, type=int, help='The ID of the user to get recommendations for.')
+@click.option('--time', required=True, type=str, help="The reference time for recommendations (e.g., '2019-11-01 00:00:00').")
+def alternatives(user_id, time):
+    """Recommends alternative products from the same category and price range."""
     client = get_client()
     if not client:
         return
@@ -182,15 +184,18 @@ def alternatives(user_id, point_in_time):
                     category_id,
                     price
                 FROM event
-                WHERE user_id = %(user_id)s AND event_time < %(point_in_time)s
+                WHERE user_id = %(user_id)s AND event_type = 'view' AND event_time < %(point_in_time)s
                 ORDER BY event_time DESC
                 LIMIT 1
             )
         SELECT
             product_id,
+            any(category_code),
+            any(brand),
             count() AS popularity_score
         FROM event
         WHERE category_id = (SELECT category_id FROM last_viewed_product)
+          AND event_type = 'view'
           AND event_time < %(point_in_time)s
           AND product_id != (SELECT product_id FROM last_viewed_product)
           AND price BETWEEN (SELECT price FROM last_viewed_product) * 0.8 AND (SELECT price FROM last_viewed_product) * 1.2
@@ -198,14 +203,22 @@ def alternatives(user_id, point_in_time):
         ORDER BY popularity_score DESC
         LIMIT 10;
     """
-    params = {'user_id': user_id, 'point_in_time': point_in_time}
+    params = {'user_id': user_id, 'point_in_time': time}
     try:
         click.echo(f"Getting alternative recommendations for user {user_id}...")
         results = client.execute(query, params)
         if results:
-            click.echo("Top 10 alternative recommendations (product_id, popularity_score):")
+            console = Console()
+            table = Table(title=f"Top 10 Alternative Recommendations for User {user_id}")
+            table.add_column("Product ID", justify="right", style="cyan", no_wrap=True)
+            table.add_column("Category", style="magenta")
+            table.add_column("Brand", style="green")
+            table.add_column("Popularity Score", justify="right", style="yellow")
+
             for row in results:
-                click.echo(f"- {row[0]} (score: {row[1]})")
+                table.add_row(str(row[0]), str(row[1]), str(row[2]), str(row[3]))
+
+            console.print(table)
         else:
             click.echo("No alternative recommendations found.")
     except Exception as e:
@@ -213,56 +226,62 @@ def alternatives(user_id, point_in_time):
 
 
 @cli.command('discovery')
-@click.argument('user_id', type=int)
-@click.argument('point_in_time', type=str)
-def discovery(user_id, point_in_time):
-    """
-    Recommends products based on behavior of similar users.
-    
-    USER_ID: The ID of the user to get recommendations for.
-    POINT_IN_TIME: The reference time for recommendations (e.g., '2019-11-01 00:00:00').
-    """
+@click.option('--user-id', required=True, type=int, help='The ID of the user to get recommendations for.')
+@click.option('--time', required=True, type=str, help="The reference time for recommendations (e.g., '2019-11-01 00:00:00').")
+def discovery(user_id, time):
+    """Recommends products based on behavior of similar users."""
     client = get_client()
     if not client:
         return
 
     query = """
         WITH
-            target_user_purchases AS (
+            target_user_views AS (
                 SELECT DISTINCT product_id
                 FROM event
                 WHERE user_id = %(user_id)s
-                  AND event_type = 'purchase'
+                  AND event_type = 'view'
                   AND event_time < %(point_in_time)s
             ),
             similar_users AS (
                 SELECT DISTINCT user_id
                 FROM event
-                WHERE product_id IN (SELECT product_id FROM target_user_purchases)
+                WHERE product_id IN (SELECT product_id FROM target_user_views)
                   AND user_id != %(user_id)s
+                  AND event_type = 'view'
                   AND event_time < %(point_in_time)s
                 LIMIT 1000
             )
         SELECT
             product_id,
+            any(category_code),
+            any(brand),
             count(DISTINCT user_id) AS recommendation_score
         FROM event
         WHERE user_id IN (SELECT user_id FROM similar_users)
-          AND event_type = 'purchase'
-          AND product_id NOT IN (SELECT product_id FROM target_user_purchases)
+          AND event_type = 'view'
+          AND product_id NOT IN (SELECT product_id FROM target_user_views)
           AND event_time < %(point_in_time)s
         GROUP BY product_id
         ORDER BY recommendation_score DESC
         LIMIT 10;
     """
-    params = {'user_id': user_id, 'point_in_time': point_in_time}
+    params = {'user_id': user_id, 'point_in_time': time}
     try:
         click.echo(f"Getting discovery recommendations for user {user_id}...")
         results = client.execute(query, params)
         if results:
-            click.echo("Top 10 discovery recommendations (product_id, recommendation_score):")
+            console = Console()
+            table = Table(title=f"Top 10 Discovery Recommendations for User {user_id}")
+            table.add_column("Product ID", justify="right", style="cyan", no_wrap=True)
+            table.add_column("Category", style="magenta")
+            table.add_column("Brand", style="green")
+            table.add_column("Recommendation Score", justify="right", style="yellow")
+
             for row in results:
-                click.echo(f"- {row[0]} (score: {row[1]})")
+                table.add_row(str(row[0]), str(row[1]), str(row[2]), str(row[3]))
+
+            console.print(table)
         else:
             click.echo("No discovery recommendations found.")
     except Exception as e:
